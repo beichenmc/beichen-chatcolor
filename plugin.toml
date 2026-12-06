@@ -1,0 +1,18 @@
+# chatcolor — Chat color styling plugin (/chatcolor GUI, solid/hex/rainbow/group chat colors).
+# Config: plugins/chatcolor/config.yml, persisted player colors: plugins/chatcolor/players.yml
+commands = ["chatcolor", "cc"]
+
+[command-permissions]
+"chatcolor" = "chatcolor.use"
+"cc" = "chatcolor.use"
+
+[permissions]
+"chatcolor.use" = "true"
+"chatcolor.change.self" = "true"
+"chatcolor.change.others" = "op"
+"chatcolor.admin" = "op"
+"chatcolor.color.*" = "op"
+"chatcolor.modifier.*" = "op"
+"chatcolor.use-hex-codes" = "op"
+"chatcolor.custom.*" = "op"
+"chatcolor.custom.rainbow" = "op"

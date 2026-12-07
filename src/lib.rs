@@ -8,8 +8,10 @@
 //! - Compatible `config.yml` schema (`settings.default-color`, `command-opens-gui`,
 //!   `force-group-colors`, `ignore-symbol-prefixes`, `group-colors`, `custom-colors`).
 //! - Persisted per-player color selections in `plugins/chatcolor/players.yml`.
-//! - Rewrites `AsyncChat` at `Priority::Lowest` using server-trusted `§` codes (`§c`, `§#RRGGBB`,
-//!   `§l`, etc.), preserving `@team` / `!` symbol prefixes and composing seamlessly with `plugins/chat`.
+//! - Rewrites `AsyncChat` at `Priority::High` (`ignore_cancelled = true`) using server-trusted
+//!   `§` codes (`§c`, `§#RRGGBB`, `§l`, etc.), preserving `@team` / `!` symbol prefixes so it runs
+//!   after vanish (`Low`) and game-mode team/spectator/FAQ chat listeners (`Normal`) and right
+//!   before `plugins/chat` (`Highest`) renders the final global line.
 //! - Performance gate: `GuiClick` and `MenuClose` listeners stay muted when 0 players have the GUI open.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -114,7 +116,7 @@ struct Config {
 const DEFAULT_CONFIG: &str = r#"# Chat color plugin configuration
 version: 1.16.1
 settings:
-  event-priority: LOWEST
+  event-priority: HIGH
   default-color: '&f'
   default-color-enabled: true
   command-opens-gui: true
@@ -513,7 +515,10 @@ impl Guest for ChatColorPlugin {
         let config = load_config();
         let players = load_players();
         let count = players.len();
-        events::register(EventKind::AsyncChat, Priority::Lowest, true);
+        // High + ignore_cancelled: runs after vanish (Low) and game-mode team/spectator/FAQ
+        // handlers (Normal), and right before chat formatting (Highest), so color codes never leak
+        // into MiniMessage/literal private channels or break plain-text matchers.
+        events::register(EventKind::AsyncChat, Priority::High, true);
         events::register(EventKind::GuiClick, Priority::Normal, false);
         events::register(EventKind::MenuClose, Priority::Monitor, false);
         events::register(EventKind::PlayerQuit, Priority::Monitor, false);

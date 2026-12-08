@@ -2,7 +2,7 @@
 
 Independent Rust/WASM chat styling plugin for BeichenMC with `/chatcolor`-compatible commands, GUI, and YAML config (per-player colors, hex, rainbow presets, and group colors).
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 

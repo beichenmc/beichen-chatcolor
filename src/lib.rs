@@ -493,9 +493,17 @@ fn make_gui_item(slot: i32, item_id: &str, name_mm: &str, lore_mm: &[&str]) -> G
 
 fn build_gui_items(uid: &str, current: &PlayerColor) -> Vec<GuiItem> {
     let mut items = Vec::with_capacity(24);
+    let is_super = server::get_player_info(uid).is_some_and(|p| p.op)
+        || player::has_permission(uid, "chatcolor.admin");
+    let all_colors = is_super || player::has_permission(uid, "chatcolor.color.*");
+    let all_mods = is_super || player::has_permission(uid, "chatcolor.modifier.*");
     for (idx, c) in COLORS.iter().enumerate() {
-        let allowed = has_color_perm(uid, c);
-        let selected = current.color.eq_ignore_ascii_case(&c.code.to_string());
+        let allowed = all_colors
+            || player::has_permission(uid, &format!("chatcolor.color.{}", c.name))
+            || player::has_permission(uid, &format!("chatcolor.color.{}", c.name.replace('_', "-")))
+            || player::has_permission(uid, &format!("chatcolor.color.{}", c.code));
+        let selected = current.color.len() == 1
+            && current.color.as_bytes()[0].eq_ignore_ascii_case(&(c.code as u8));
         let name = format!("<!italic>{}{}", c.mm, c.display);
         let status = if selected {
             "<!italic><green>Selected"
@@ -507,7 +515,9 @@ fn build_gui_items(uid: &str, current: &PlayerColor) -> Vec<GuiItem> {
         items.push(make_gui_item(idx as i32, c.item, &name, &[status]));
     }
     for m in &MODIFIERS {
-        let allowed = has_modifier_perm(uid, m);
+        let allowed = all_mods
+            || player::has_permission(uid, &format!("chatcolor.modifier.{}", m.name))
+            || player::has_permission(uid, &format!("chatcolor.modifier.{}", m.code));
         let active = current.modifiers.contains(&m.code);
         let name = format!("<!italic><yellow>{}", m.display);
         let status = if active {
@@ -519,7 +529,9 @@ fn build_gui_items(uid: &str, current: &PlayerColor) -> Vec<GuiItem> {
         };
         items.push(make_gui_item(m.slot, m.item, &name, &[status]));
     }
-    let rainbow_ok = has_custom_perm(uid, "rainbow");
+    let rainbow_ok = is_super
+        || player::has_permission(uid, "chatcolor.custom.*")
+        || player::has_permission(uid, "chatcolor.custom.rainbow");
     let rainbow_sel = current.color.eq_ignore_ascii_case("rainbow");
     items.push(make_gui_item(
         24,
@@ -704,6 +716,13 @@ impl Guest for ChatColorPlugin {
                         let Some(rt) = guard.as_mut() else {
                             return event;
                         };
+                        let already_active = rt.players.get(&uid).map_or(c.code == 'f', |p| {
+                            p.color.len() == 1
+                                && p.color.as_bytes()[0].eq_ignore_ascii_case(&(c.code as u8))
+                        });
+                        if already_active {
+                            return event;
+                        }
                         let entry = rt.players.entry(uid.clone()).or_default();
                         entry.color = c.code.to_string();
                         entry.display_label()
@@ -747,6 +766,13 @@ impl Guest for ChatColorPlugin {
                         let Some(rt) = guard.as_mut() else {
                             return event;
                         };
+                        if rt
+                            .players
+                            .get(&uid)
+                            .is_some_and(|p| p.color.eq_ignore_ascii_case("rainbow"))
+                        {
+                            return event;
+                        }
                         let entry = rt.players.entry(uid.clone()).or_default();
                         entry.color = "rainbow".to_string();
                     }
@@ -757,15 +783,20 @@ impl Guest for ChatColorPlugin {
                     );
                     open_color_gui(&uid);
                 } else if slot == 26 {
-                    if let Some(rt) = RUNTIME.lock().as_mut() {
-                        rt.players.remove(&uid);
+                    let changed = RUNTIME
+                        .lock()
+                        .as_mut()
+                        .is_some_and(|rt| rt.players.remove(&uid).is_some());
+                    if changed {
+                        save_players_from_runtime();
                     }
-                    save_players_from_runtime();
                     send_mm(
                         &ChatTarget::Player(uid.clone()),
                         &format!("{PREFIX}Your color has been cleared."),
                     );
-                    open_color_gui(&uid);
+                    if changed {
+                        open_color_gui(&uid);
+                    }
                 }
             }
             Event::MenuClose(ev) => {
@@ -880,10 +911,13 @@ impl Guest for ChatColorPlugin {
             }
             "clear" | "reset" | "default" => {
                 if let Some(uid) = sender_uid {
-                    if let Some(rt) = RUNTIME.lock().as_mut() {
-                        rt.players.remove(uid);
+                    let changed = RUNTIME
+                        .lock()
+                        .as_mut()
+                        .is_some_and(|rt| rt.players.remove(uid).is_some());
+                    if changed {
+                        save_players_from_runtime();
                     }
-                    save_players_from_runtime();
                     send_mm(&target_chat, &format!("{PREFIX}Your color has been cleared."));
                 }
                 return true;
@@ -921,10 +955,13 @@ impl Guest for ChatColorPlugin {
             color_tok.to_ascii_lowercase().as_str(),
             "clear" | "reset" | "default"
         ) {
-            if let Some(rt) = RUNTIME.lock().as_mut() {
-                rt.players.remove(&target_uid);
+            let changed = RUNTIME
+                .lock()
+                .as_mut()
+                .is_some_and(|rt| rt.players.remove(&target_uid).is_some());
+            if changed {
+                save_players_from_runtime();
             }
-            save_players_from_runtime();
             send_mm(
                 &target_chat,
                 &format!("{PREFIX}Cleared chat color for <white>{target_name}</white>."),
@@ -1005,15 +1042,22 @@ impl Guest for ChatColorPlugin {
             modifiers: mods,
         };
         let label = pc.display_label();
-        let notify_others = {
+        let (changed, notify_others) = {
             let mut guard = RUNTIME.lock();
             let Some(rt) = guard.as_mut() else {
                 return true;
             };
-            rt.players.insert(target_uid.clone(), pc);
-            rt.config.settings.notify_others
+            let changed = if rt.players.get(&target_uid) != Some(&pc) {
+                rt.players.insert(target_uid.clone(), pc);
+                true
+            } else {
+                false
+            };
+            (changed, rt.config.settings.notify_others)
         };
-        save_players_from_runtime();
+        if changed {
+            save_players_from_runtime();
+        }
 
         if changing_other {
             send_mm(

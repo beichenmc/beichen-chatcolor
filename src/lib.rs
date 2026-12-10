@@ -226,20 +226,78 @@ fn parse_hex(token: &str) -> Option<String> {
     }
 }
 
-fn parse_color_spec(spec: &str) -> PlayerColor {
+fn parse_hex_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.len() == 6 && bytes.iter().all(u8::is_ascii_hexdigit) {
+        let s = std::str::from_utf8(bytes).ok()?;
+        Some(format!("#{}", s.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn parse_color_spec(spec: &str, custom_colors: &BTreeMap<String, String>) -> PlayerColor {
     let mut out = PlayerColor::default();
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return out;
     }
-    if let Some(hex) = parse_hex(trimmed) {
-        out.color = hex;
-        return out;
+
+    // Direct single-token or whitespace-separated names (e.g. "gold", "rainbow", "gold bold", "#FF8800 bold").
+    if !trimmed.starts_with('&') && !trimmed.starts_with('§') {
+        if let Some(hex) = parse_hex(trimmed) {
+            out.color = hex;
+            return out;
+        }
+        if trimmed.eq_ignore_ascii_case("rainbow") {
+            out.color = "rainbow".to_string();
+            return out;
+        }
+        if custom_colors.contains_key(trimmed) {
+            out.color = trimmed.to_string();
+            return out;
+        }
+        if let Some(c) = find_color(trimmed) {
+            out.color = c.code.to_string();
+            return out;
+        }
+        if trimmed.contains(char::is_whitespace) {
+            let mut matched_any = false;
+            for tok in trimmed.split_whitespace() {
+                if tok.eq_ignore_ascii_case("rainbow") {
+                    out.color = "rainbow".to_string();
+                    matched_any = true;
+                } else if let Some(hex) = parse_hex(tok) {
+                    out.color = hex;
+                    matched_any = true;
+                } else if custom_colors.contains_key(tok) {
+                    out.color = tok.to_string();
+                    matched_any = true;
+                } else if let Some(c) = find_color(tok) {
+                    out.color = c.code.to_string();
+                    matched_any = true;
+                } else if let Some(m) = find_modifier(tok) {
+                    out.modifiers.insert(m.code);
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                return out;
+            }
+        }
     }
+
     let mut i = 0;
     let bytes = trimmed.as_bytes();
     while i < bytes.len() {
-        if (bytes[i] == b'&' || bytes[i] == b'\xc2') && i + 1 < bytes.len() {
+        if bytes[i] == b'#' && i + 7 <= bytes.len() {
+            if let Some(hex) = parse_hex_bytes(&bytes[i + 1..i + 7]) {
+                out.color = hex;
+                i += 7;
+                continue;
+            }
+            break;
+        }
+        if (bytes[i] == b'&' || bytes[i] == 0xC2) && i + 1 < bytes.len() {
             let next_idx = if bytes[i] == b'&' {
                 i + 1
             } else if i + 2 < bytes.len() && bytes[i + 1] == 0xA7 {
@@ -248,8 +306,12 @@ fn parse_color_spec(spec: &str) -> PlayerColor {
                 i += 1;
                 continue;
             };
-            if trimmed[next_idx..].starts_with('#')
-                && let Some(hex) = parse_hex(&trimmed[next_idx..next_idx.saturating_add(7).min(trimmed.len())])
+            if next_idx >= bytes.len() {
+                break;
+            }
+            if bytes[next_idx] == b'#'
+                && next_idx + 7 <= bytes.len()
+                && let Some(hex) = parse_hex_bytes(&bytes[next_idx + 1..next_idx + 7])
             {
                 out.color = hex;
                 i = next_idx + 7;
@@ -267,6 +329,46 @@ fn parse_color_spec(spec: &str) -> PlayerColor {
         }
     }
     out
+}
+
+fn resolve_effective_color<F>(
+    config: &Config,
+    saved: Option<&PlayerColor>,
+    mut has_group_perm: F,
+) -> Option<PlayerColor>
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut find_group = || {
+        for (group, spec) in &config.group_colors {
+            if has_group_perm(group) {
+                return Some(parse_color_spec(spec, &config.custom_colors));
+            }
+        }
+        None
+    };
+    if config.settings.force_group_colors {
+        if let Some(gc) = find_group() {
+            return Some(gc);
+        }
+        if let Some(pc) = saved {
+            return Some(pc.clone());
+        }
+    } else {
+        if let Some(pc) = saved {
+            return Some(pc.clone());
+        }
+        if let Some(gc) = find_group() {
+            return Some(gc);
+        }
+    }
+    if config.settings.default_color_enabled {
+        let def = parse_color_spec(&config.settings.default_color, &config.custom_colors);
+        if !def.is_plain_default() {
+            return Some(def);
+        }
+    }
+    None
 }
 
 fn apply_color_to_message(msg: &str, pc: &PlayerColor, cfg: &Config) -> String {
@@ -447,47 +549,48 @@ fn build_gui_items(uid: &str, current: &PlayerColor) -> Vec<GuiItem> {
     items
 }
 
-impl Runtime {
-    fn sync_gui_listeners(&self) {
-        let any = !self.open_guis.is_empty();
-        events::set_listening(EventKind::GuiClick, any);
-        events::set_listening(EventKind::MenuClose, any);
-    }
+fn sync_gui_listeners() {
+    let any = RUNTIME
+        .lock()
+        .as_ref()
+        .is_some_and(|rt| !rt.open_guis.is_empty());
+    events::set_listening(EventKind::GuiClick, any);
+    events::set_listening(EventKind::MenuClose, any);
+}
 
-    fn save_players(&self) {
-        if let Ok(yaml) = serde_yaml::to_string(&self.players) {
-            let _ = storage::write_file(PLAYERS_FILE, yaml.as_bytes());
-        }
+fn save_players_snapshot(players: &BTreeMap<String, PlayerColor>) {
+    if let Ok(yaml) = serde_yaml::to_string(players) {
+        let _ = storage::write_file(PLAYERS_FILE, yaml.as_bytes());
     }
+}
 
-    fn effective_color(&self, uid: &str) -> Option<PlayerColor> {
-        if self.config.settings.force_group_colors {
-            for (group, spec) in &self.config.group_colors {
-                if player::has_permission(uid, &format!("chatcolor.group.{group}")) {
-                    return Some(parse_color_spec(spec));
-                }
-            }
-        }
-        if let Some(pc) = self.players.get(uid) {
-            return Some(pc.clone());
-        }
-        if self.config.settings.default_color_enabled {
-            let def = parse_color_spec(&self.config.settings.default_color);
-            if !def.is_plain_default() {
-                return Some(def);
-            }
-        }
-        None
+fn save_players_from_runtime() {
+    let yaml = {
+        let guard = RUNTIME.lock();
+        guard
+            .as_ref()
+            .and_then(|rt| serde_yaml::to_string(&rt.players).ok())
+    };
+    if let Some(yaml) = yaml {
+        let _ = storage::write_file(PLAYERS_FILE, yaml.as_bytes());
     }
+}
 
-    fn open_color_gui(&mut self, uid: &str) {
-        let current = self.players.get(uid).cloned().unwrap_or_default();
-        let items = build_gui_items(uid, &current);
-        let title = beichen_plugin_fmt::minimessage_to_json("<gold><bold>Chat Color");
-        self.open_guis.insert(uid.to_string());
-        self.sync_gui_listeners();
-        gui::open(uid, &title, 3, &items);
+fn open_color_gui(uid: &str) {
+    let current = RUNTIME
+        .lock()
+        .as_ref()
+        .and_then(|rt| rt.players.get(uid).cloned())
+        .unwrap_or_default();
+    let items = build_gui_items(uid, &current);
+    let title = beichen_plugin_fmt::minimessage_to_json("<gold><bold>Chat Color");
+    // Open the GUI before registering `open_guis` so any synchronous `MenuClose`
+    // for a previous screen cannot evict the newly opened GUI entry.
+    gui::open(uid, &title, 3, &items);
+    if let Some(rt) = RUNTIME.lock().as_mut() {
+        rt.open_guis.insert(uid.to_string());
     }
+    sync_gui_listeners();
 }
 
 fn load_config() -> Config {
@@ -539,7 +642,7 @@ impl Guest for ChatColorPlugin {
 
     fn on_disable() {
         if let Some(rt) = RUNTIME.lock().take() {
-            rt.save_players();
+            save_players_snapshot(&rt.players);
         }
     }
 
@@ -549,28 +652,38 @@ impl Guest for ChatColorPlugin {
                 if ev.cancelled || ev.message.is_empty() {
                     return event;
                 }
-                let guard = RUNTIME.lock();
-                let Some(rt) = guard.as_ref() else {
+                let snapshot = {
+                    let guard = RUNTIME.lock();
+                    guard.as_ref().map(|rt| {
+                        (
+                            rt.config.clone(),
+                            rt.players.get(&ev.player).cloned(),
+                        )
+                    })
+                };
+                let Some((config, saved)) = snapshot else {
                     return event;
                 };
-                if rt.config.settings.ignore_symbol_prefixes
+                if config.settings.ignore_symbol_prefixes
                     && ev.message.starts_with(['@', '!', '/'])
                 {
                     return event;
                 }
-                if let Some(pc) = rt.effective_color(&ev.player) {
-                    ev.message = apply_color_to_message(&ev.message, &pc, &rt.config);
+                if let Some(pc) = resolve_effective_color(&config, saved.as_ref(), |group| {
+                    player::has_permission(&ev.player, &format!("chatcolor.group.{group}"))
+                }) {
+                    ev.message = apply_color_to_message(&ev.message, &pc, &config);
                 }
             }
             Event::GuiClick(ev) => {
                 if ev.kind != GuiKind::Simple {
                     return event;
                 }
-                let mut guard = RUNTIME.lock();
-                let Some(rt) = guard.as_mut() else {
-                    return event;
-                };
-                if !rt.open_guis.contains(&ev.player) {
+                let is_open = RUNTIME
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|rt| rt.open_guis.contains(&ev.player));
+                if !is_open {
                     return event;
                 }
                 ev.result = GuiClickResult::Cancel;
@@ -586,15 +699,21 @@ impl Guest for ChatColorPlugin {
                         );
                         return event;
                     }
-                    let entry = rt.players.entry(uid.clone()).or_default();
-                    entry.color = c.code.to_string();
-                    let label = entry.display_label();
-                    rt.save_players();
+                    let label = {
+                        let mut guard = RUNTIME.lock();
+                        let Some(rt) = guard.as_mut() else {
+                            return event;
+                        };
+                        let entry = rt.players.entry(uid.clone()).or_default();
+                        entry.color = c.code.to_string();
+                        entry.display_label()
+                    };
+                    save_players_from_runtime();
                     send_mm(
                         &ChatTarget::Player(uid.clone()),
                         &format!("{PREFIX}Set your color to: <white>{label}</white>!"),
                     );
-                    rt.open_color_gui(&uid);
+                    open_color_gui(&uid);
                 } else if let Some(m) = MODIFIERS.iter().find(|m| m.slot == slot) {
                     if !has_modifier_perm(&uid, m) {
                         send_mm(
@@ -603,12 +722,18 @@ impl Guest for ChatColorPlugin {
                         );
                         return event;
                     }
-                    let entry = rt.players.entry(uid.clone()).or_default();
-                    if !entry.modifiers.remove(&m.code) {
-                        entry.modifiers.insert(m.code);
+                    {
+                        let mut guard = RUNTIME.lock();
+                        let Some(rt) = guard.as_mut() else {
+                            return event;
+                        };
+                        let entry = rt.players.entry(uid.clone()).or_default();
+                        if !entry.modifiers.remove(&m.code) {
+                            entry.modifiers.insert(m.code);
+                        }
                     }
-                    rt.save_players();
-                    rt.open_color_gui(&uid);
+                    save_players_from_runtime();
+                    open_color_gui(&uid);
                 } else if slot == 24 {
                     if !has_custom_perm(&uid, "rainbow") {
                         send_mm(
@@ -617,36 +742,48 @@ impl Guest for ChatColorPlugin {
                         );
                         return event;
                     }
-                    let entry = rt.players.entry(uid.clone()).or_default();
-                    entry.color = "rainbow".to_string();
-                    rt.save_players();
+                    {
+                        let mut guard = RUNTIME.lock();
+                        let Some(rt) = guard.as_mut() else {
+                            return event;
+                        };
+                        let entry = rt.players.entry(uid.clone()).or_default();
+                        entry.color = "rainbow".to_string();
+                    }
+                    save_players_from_runtime();
                     send_mm(
                         &ChatTarget::Player(uid.clone()),
                         &format!("{PREFIX}Set your color to: <white>Rainbow</white>!"),
                     );
-                    rt.open_color_gui(&uid);
+                    open_color_gui(&uid);
                 } else if slot == 26 {
-                    rt.players.remove(&uid);
-                    rt.save_players();
+                    if let Some(rt) = RUNTIME.lock().as_mut() {
+                        rt.players.remove(&uid);
+                    }
+                    save_players_from_runtime();
                     send_mm(
                         &ChatTarget::Player(uid.clone()),
                         &format!("{PREFIX}Your color has been cleared."),
                     );
-                    rt.open_color_gui(&uid);
+                    open_color_gui(&uid);
                 }
             }
             Event::MenuClose(ev) => {
-                if let Some(rt) = RUNTIME.lock().as_mut()
-                    && rt.open_guis.remove(&ev.player)
-                {
-                    rt.sync_gui_listeners();
+                let removed = RUNTIME
+                    .lock()
+                    .as_mut()
+                    .is_some_and(|rt| rt.open_guis.remove(&ev.player));
+                if removed {
+                    sync_gui_listeners();
                 }
             }
             Event::PlayerQuit(ev) => {
-                if let Some(rt) = RUNTIME.lock().as_mut()
-                    && rt.open_guis.remove(&ev.player)
-                {
-                    rt.sync_gui_listeners();
+                let removed = RUNTIME
+                    .lock()
+                    .as_mut()
+                    .is_some_and(|rt| rt.open_guis.remove(&ev.player));
+                if removed {
+                    sync_gui_listeners();
                 }
             }
             _ => {}
@@ -674,17 +811,25 @@ impl Guest for ChatColorPlugin {
                     || server::get_player_info(u).is_some_and(|p| p.op)
             });
 
-        let mut guard = RUNTIME.lock();
-        let Some(rt) = guard.as_mut() else {
+        if RUNTIME.lock().is_none() {
             return true;
-        };
+        }
 
         if args.is_empty() {
             if let Some(uid) = sender_uid {
-                if rt.config.settings.command_opens_gui {
-                    rt.open_color_gui(uid);
+                let (opens_gui, cur) = {
+                    let guard = RUNTIME.lock();
+                    let Some(rt) = guard.as_ref() else {
+                        return true;
+                    };
+                    (
+                        rt.config.settings.command_opens_gui,
+                        rt.players.get(uid).cloned().unwrap_or_default(),
+                    )
+                };
+                if opens_gui {
+                    open_color_gui(uid);
                 } else {
-                    let cur = rt.players.get(uid).cloned().unwrap_or_default();
                     send_mm(
                         &target_chat,
                         &format!("{PREFIX}Current color: <white>{}</white>", cur.display_label()),
@@ -706,18 +851,27 @@ impl Guest for ChatColorPlugin {
                     send_mm(&target_chat, &format!("{PREFIX}<red>No permission.</red>"));
                     return true;
                 }
-                rt.config = load_config();
+                let new_cfg = load_config();
+                if let Some(rt) = RUNTIME.lock().as_mut() {
+                    rt.config = new_cfg;
+                }
                 send_mm(&target_chat, &format!("{PREFIX}Reloaded configs!"));
                 return true;
             }
             "gui" => {
                 if let Some(uid) = sender_uid {
-                    rt.open_color_gui(uid);
+                    open_color_gui(uid);
                 }
                 return true;
             }
             "available" => {
-                let names: Vec<&str> = COLORS.iter().map(|c| c.name).collect();
+                let custom_names: Vec<String> = RUNTIME
+                    .lock()
+                    .as_ref()
+                    .map(|rt| rt.config.custom_colors.keys().cloned().collect())
+                    .unwrap_or_default();
+                let mut names: Vec<String> = COLORS.iter().map(|c| c.name.to_string()).collect();
+                names.extend(custom_names);
                 send_mm(
                     &target_chat,
                     &format!("{PREFIX}Colors: <white>{}</white>, rainbow, #RRGGBB", names.join(", ")),
@@ -726,8 +880,10 @@ impl Guest for ChatColorPlugin {
             }
             "clear" | "reset" | "default" => {
                 if let Some(uid) = sender_uid {
-                    rt.players.remove(uid);
-                    rt.save_players();
+                    if let Some(rt) = RUNTIME.lock().as_mut() {
+                        rt.players.remove(uid);
+                    }
+                    save_players_from_runtime();
                     send_mm(&target_chat, &format!("{PREFIX}Your color has been cleared."));
                 }
                 return true;
@@ -737,8 +893,9 @@ impl Guest for ChatColorPlugin {
 
         // Check if first arg is another online player (`/chatcolor <player> <color> [modifiers...]`).
         let (target_uid, target_name, color_args, changing_other) =
-            if args.len() >= 2 && server::get_player_info(&args[0]).is_some() {
-                let info = server::get_player_info(&args[0]).unwrap();
+            if args.len() >= 2
+                && let Some(info) = server::get_player_info(&args[0])
+            {
                 let is_other = sender_uid != Some(info.uuid.as_str());
                 if is_other
                     && !is_admin
@@ -764,14 +921,21 @@ impl Guest for ChatColorPlugin {
             color_tok.to_ascii_lowercase().as_str(),
             "clear" | "reset" | "default"
         ) {
-            rt.players.remove(&target_uid);
-            rt.save_players();
+            if let Some(rt) = RUNTIME.lock().as_mut() {
+                rt.players.remove(&target_uid);
+            }
+            save_players_from_runtime();
             send_mm(
                 &target_chat,
                 &format!("{PREFIX}Cleared chat color for <white>{target_name}</white>."),
             );
             return true;
         }
+
+        let is_custom = RUNTIME
+            .lock()
+            .as_ref()
+            .is_some_and(|rt| rt.config.custom_colors.contains_key(color_tok));
 
         let new_color = if color_tok.eq_ignore_ascii_case("rainbow") {
             if !changing_other && !is_admin && !has_custom_perm(&target_uid, "rainbow") {
@@ -800,7 +964,7 @@ impl Guest for ChatColorPlugin {
                 return true;
             }
             c.code.to_string()
-        } else if rt.config.custom_colors.contains_key(color_tok) {
+        } else if is_custom {
             if !changing_other && !is_admin && !has_custom_perm(&target_uid, color_tok) {
                 send_mm(
                     &target_chat,
@@ -841,15 +1005,22 @@ impl Guest for ChatColorPlugin {
             modifiers: mods,
         };
         let label = pc.display_label();
-        rt.players.insert(target_uid.clone(), pc);
-        rt.save_players();
+        let notify_others = {
+            let mut guard = RUNTIME.lock();
+            let Some(rt) = guard.as_mut() else {
+                return true;
+            };
+            rt.players.insert(target_uid.clone(), pc);
+            rt.config.settings.notify_others
+        };
+        save_players_from_runtime();
 
         if changing_other {
             send_mm(
                 &target_chat,
                 &format!("{PREFIX}Set <red>{target_name}</red>'s color to: <white>{label}</white>!"),
             );
-            if rt.config.settings.notify_others {
+            if notify_others {
                 send_mm(
                     &ChatTarget::Player(target_uid),
                     &format!("{PREFIX}<red>{}</red> set your color to: <white>{label}</white>!", sender.name),
@@ -872,10 +1043,21 @@ impl Guest for ChatColorPlugin {
             .last()
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
+        let custom_names: Vec<String> = RUNTIME
+            .lock()
+            .as_ref()
+            .map(|rt| rt.config.custom_colors.keys().cloned().collect())
+            .unwrap_or_default();
         if args.len() <= 1 {
             let mut opts: Vec<String> = COLORS.iter().map(|c| c.name.to_string()).collect();
+            opts.extend(custom_names);
             opts.extend(["rainbow", "default", "clear", "gui", "available", "reload"].map(str::to_string));
-            opts.into_iter().filter(|o| o.starts_with(&pfx)).collect()
+            opts.into_iter().filter(|o| o.to_ascii_lowercase().starts_with(&pfx)).collect()
+        } else if args.len() == 2 && server::get_player_info(&args[0]).is_some() {
+            let mut opts: Vec<String> = COLORS.iter().map(|c| c.name.to_string()).collect();
+            opts.extend(custom_names);
+            opts.extend(["rainbow", "default", "clear"].map(str::to_string));
+            opts.into_iter().filter(|o| o.to_ascii_lowercase().starts_with(&pfx)).collect()
         } else {
             MODIFIERS
                 .iter()
@@ -915,5 +1097,52 @@ mod tests {
             modifiers: BTreeSet::new(),
         };
         assert_eq!(apply_color_to_message("ab c", &rb, &cfg), "§ca§6b §ec");
+    }
+
+    #[test]
+    fn parses_named_hex_modifiers_custom_and_multibyte_safely() {
+        let mut custom = BTreeMap::new();
+        custom.insert("fire".to_string(), "&c,&6,&e".to_string());
+
+        assert_eq!(parse_color_spec("gold", &custom).color, "6");
+        assert_eq!(parse_color_spec("rainbow", &custom).color, "rainbow");
+        assert_eq!(parse_color_spec("fire", &custom).color, "fire");
+
+        let hex_mod = parse_color_spec("#ff8800&l&o", &custom);
+        assert_eq!(hex_mod.color, "#FF8800");
+        assert_eq!(hex_mod.modifiers, BTreeSet::from(['l', 'o']));
+
+        let named_mod = parse_color_spec("aqua bold italic", &custom);
+        assert_eq!(named_mod.color, "b");
+        assert_eq!(named_mod.modifiers, BTreeSet::from(['l', 'o']));
+
+        // Multi-byte UTF-8 after `&#` or `§#` must never panic.
+        let _ = parse_color_spec("&#日本語テスト", &custom);
+        let _ = parse_color_spec("§#🎉🎉🎉", &custom);
+    }
+
+    #[test]
+    fn force_group_colors_controls_precedence_between_group_and_personal() {
+        let mut cfg = Config::default();
+        cfg.group_colors.insert("vip".to_string(), "gold".to_string());
+        cfg.settings.default_color = "&7".to_string();
+        let personal = PlayerColor {
+            color: "a".to_string(),
+            modifiers: BTreeSet::new(),
+        };
+
+        // force_group_colors = true: group beats personal.
+        cfg.settings.force_group_colors = true;
+        let forced = resolve_effective_color(&cfg, Some(&personal), |g| g == "vip").unwrap();
+        assert_eq!(forced.color, "6");
+
+        // force_group_colors = false: personal beats group, but group still beats default!
+        cfg.settings.force_group_colors = false;
+        let kept_personal = resolve_effective_color(&cfg, Some(&personal), |g| g == "vip").unwrap();
+        assert_eq!(kept_personal.color, "a");
+        let fallback_group = resolve_effective_color(&cfg, None, |g| g == "vip").unwrap();
+        assert_eq!(fallback_group.color, "6");
+        let fallback_default = resolve_effective_color(&cfg, None, |_| false).unwrap();
+        assert_eq!(fallback_default.color, "7");
     }
 }
